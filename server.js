@@ -78,17 +78,9 @@ app.get('/verify', async (req, res) => {
   const uid = String(req.query.u || '').trim();
   if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('Invalid user id');
 
-  // Gate 1: hard allowlist. User must be in BUYER_IDS or buyers.json. No
-  // exceptions — role alone does NOT grant access.
-  if (!BUYERS.has(uid)) {
-    return res.status(403).type('text/plain').send(
-      "Your account is not on the paid list. If you paid, open a ticket with id " + uid + "."
-    );
-  }
-
-  // Gate 2: still must have role in an approved server (keeps allowlisted
-  // users honest — if you remove their role, they lose access immediately).
+  // Check Discord: is user in any approved guild with any approved role?
   let seenInAnyGuild = false;
+  let hasRole = false;
   let lastApiErr = null;
   for (const guildId of GUILDS) {
     try {
@@ -102,16 +94,34 @@ app.get('/verify', async (req, res) => {
       const m = await r.json();
       if (!Array.isArray(m.roles)) continue;
       for (const role of m.roles) {
-        if (ROLES.includes(role)) return res.type('text/plain').send('ok');
+        if (ROLES.includes(role)) { hasRole = true; break; }
       }
+      if (hasRole) break;
     } catch (e) {
       lastApiErr = (e.message || String(e));
     }
   }
 
+  // Already on the paid list → still needs the role (lose role = lose access).
+  if (BUYERS.has(uid)) {
+    if (hasRole) return res.type('text/plain').send('ok');
+    if (lastApiErr && !seenInAnyGuild) return res.status(502).type('text/plain').send('Upstream error: ' + lastApiErr);
+    return res.status(403).type('text/plain').send("Your buyer role was removed. Contact support.");
+  }
+
+  // Not on the list yet. If they have the role, auto-enroll them on first
+  // verify. (Only safe if your Discord server never auto-grants the buyer role
+  // — otherwise anyone who joins gets added for free.)
+  if (hasRole) {
+    BUYERS.add(uid);
+    saveBuyers();
+    console.log('[auto-enroll] added ' + uid + ' on first verify (total: ' + BUYERS.size + ')');
+    return res.type('text/plain').send('ok');
+  }
+
   if (lastApiErr && !seenInAnyGuild) return res.status(502).type('text/plain').send('Upstream error: ' + lastApiErr);
   if (!seenInAnyGuild) return res.status(403).type('text/plain').send('You are not in the approved server.');
-  return res.status(403).type('text/plain').send("Your buyer role was removed. Contact support.");
+  return res.status(403).type('text/plain').send("You don't have the required role. Ask an admin.");
 });
 
 // Admin endpoints — require ADMIN_TOKEN. Use these to manage the buyer list.
