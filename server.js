@@ -1,53 +1,130 @@
-// Aurora Discord role gate — minimal Express server.
-// Deploy on Render.com (free tier), Railway, Fly.io, or anywhere Node runs.
-//
-// ENV VARS required (set in hosting dashboard):
-//   DISCORD_BOT_TOKEN   — bot token from discord.com/developers → your app → Bot → Reset Token
-//   GUILD_ID            — your Discord server ID (enable Dev Mode, right-click server → Copy Server ID)
-//   ROLE_ID             — the role ID that grants access (right-click role in Server Settings → Copy Role ID)
-//
-// Endpoint:
-//   GET /verify?u=<discord_user_id>
-//     → "ok"                               (user has the role)
-//     → "You don't have the required role" (user is in guild but no role)
-//     → "You are not in the server"        (user not in guild)
-//     → "Invalid user id"                  (not numeric)
+// aurora-gate: Discord role verifier + OAuth2 identify flow.
+// Endpoints:
+//   GET  /                     → "aurora-gate alive"
+//   GET  /verify?u=<id>         → "ok" | error text  (role check via bot)
+//   GET  /auth-url?state=<X>    → returns Discord OAuth URL for user to open
+//   GET  /oauth/callback?code=  → Discord redirect target, exchanges code, stores user_id
+//   GET  /poll?state=<X>        → returns the user_id once callback fired, else 404
 
 const express = require('express');
+const crypto = require('crypto');
 const app = express();
 
-const BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
-const GUILD_ID  = process.env.GUILD_ID;
-const ROLE_ID   = process.env.ROLE_ID;
+const BOT_TOKEN     = process.env.DISCORD_BOT_TOKEN;
+const GUILD_ID      = process.env.GUILD_ID;
+const ROLE_ID       = process.env.ROLE_ID;
+const CLIENT_ID     = process.env.DISCORD_CLIENT_ID     || '';
+const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+// Public URL where Discord will redirect after authorize. Must EXACTLY match
+// one of the Redirects configured in your Discord app's OAuth2 settings.
+const REDIRECT_BASE = process.env.REDIRECT_BASE || '';   // e.g. https://foo.up.railway.app
+const REDIRECT_URI  = REDIRECT_BASE ? (REDIRECT_BASE + '/oauth/callback') : '';
 
 if (!BOT_TOKEN || !GUILD_ID || !ROLE_ID) {
   console.error('Missing env vars. Set DISCORD_BOT_TOKEN, GUILD_ID, ROLE_ID.');
   process.exit(1);
 }
 
-app.get('/', (req, res) => res.type('text').send('aurora-gate alive'));
+// in-memory state → user_id map (TTL 10 min)
+const pending = new Map();
+function putPending(state, uid) {
+  pending.set(state, { uid, at: Date.now() });
+  setTimeout(() => pending.delete(state), 10 * 60 * 1000);
+}
+
+app.get('/', (_req, res) => res.type('text/plain').send('aurora-gate alive'));
 
 app.get('/verify', async (req, res) => {
-  res.type('text');
   const uid = String(req.query.u || '').trim();
-  if (!/^\d{15,22}$/.test(uid)) {
-    return res.status(400).send('Invalid user id');
-  }
+  if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('Invalid user id');
   try {
     const r = await fetch(`https://discord.com/api/v10/guilds/${GUILD_ID}/members/${uid}`, {
       headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
     });
-    if (r.status === 404) return res.status(403).send('You are not in the server. Join first.');
-    if (!r.ok) return res.status(502).send(`Discord API error: ${r.status}`);
-    const member = await r.json();
-    if (Array.isArray(member.roles) && member.roles.includes(ROLE_ID)) {
-      return res.send('ok');
-    }
-    return res.status(403).send("You don't have the required role. Ask an admin.");
+    if (r.status === 404) return res.status(403).type('text/plain').send('You are not in the server. Join first.');
+    if (!r.ok) return res.status(502).type('text/plain').send('Discord API error: ' + r.status);
+    const m = await r.json();
+    if (Array.isArray(m.roles) && m.roles.includes(ROLE_ID)) return res.type('text/plain').send('ok');
+    return res.status(403).type('text/plain').send("You don't have the required role. Ask an admin.");
   } catch (e) {
-    return res.status(502).send('Upstream error: ' + (e.message || 'unknown'));
+    return res.status(502).type('text/plain').send('Upstream error: ' + (e.message || e));
   }
 });
 
+app.get('/auth-url', (req, res) => {
+  if (!CLIENT_ID || !REDIRECT_URI) return res.status(500).type('text/plain').send('OAuth not configured: set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, REDIRECT_BASE');
+  const state = String(req.query.state || '').trim() || crypto.randomBytes(12).toString('hex');
+  const url = 'https://discord.com/oauth2/authorize?' + new URLSearchParams({
+    client_id: CLIENT_ID,
+    response_type: 'code',
+    redirect_uri: REDIRECT_URI,
+    scope: 'identify',
+    state,
+    prompt: 'consent'
+  }).toString();
+  res.type('application/json').send(JSON.stringify({ state, url }));
+});
+
+app.get('/oauth/callback', async (req, res) => {
+  const code = String(req.query.code || '');
+  const state = String(req.query.state || '');
+  if (!code || !state) return res.status(400).type('text/plain').send('missing code/state');
+  try {
+    const tokRes = await fetch('https://discord.com/api/v10/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: CLIENT_ID,
+        client_secret: CLIENT_SECRET,
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: REDIRECT_URI
+      })
+    });
+    if (!tokRes.ok) {
+      const body = await tokRes.text();
+      return res.status(502).type('text/html').send(page('Authorization failed',
+        'Discord token exchange failed: ' + escapeHtml(body.slice(0, 200))));
+    }
+    const tok = await tokRes.json();
+    const meRes = await fetch('https://discord.com/api/v10/users/@me', {
+      headers: { 'Authorization': `Bearer ${tok.access_token}` }
+    });
+    if (!meRes.ok) return res.status(502).type('text/html').send(page('Authorization failed', 'Could not fetch Discord user.'));
+    const me = await meRes.json();
+    putPending(state, me.id);
+    return res.type('text/html').send(page('Authorization complete',
+      `Hi <b>${escapeHtml(me.username || 'friend')}</b>. You can close this tab and return to Aurora.`));
+  } catch (e) {
+    return res.status(502).type('text/html').send(page('Authorization failed', escapeHtml(String(e.message || e))));
+  }
+});
+
+app.get('/poll', (req, res) => {
+  const state = String(req.query.state || '').trim();
+  const p = pending.get(state);
+  if (!p) return res.status(404).type('text/plain').send('pending');
+  pending.delete(state);
+  return res.type('text/plain').send(p.uid);
+});
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function page(title, body) {
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)} · aurora-gate</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;background:#07060e;color:#e8e6f5;font-family:system-ui,-apple-system,sans-serif;height:100%}
+.wrap{display:flex;align-items:center;justify-content:center;min-height:100%;padding:24px}
+.card{background:#11101c;border:1px solid #1e1d36;border-radius:16px;padding:32px;max-width:420px;text-align:center}
+h1{color:#6066ff;font-size:22px;margin:0 0 10px}
+p{color:#8c8aa8;line-height:1.5;margin:0}
+b{color:#e8e6f5}
+</style></head><body><div class="wrap"><div class="card">
+<h1>${escapeHtml(title)}</h1><p>${body}</p></div></div></body></html>`;
+}
+
 const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`aurora-gate listening on ${PORT}`));
+app.listen(PORT, () => console.log('aurora-gate listening on', PORT));
