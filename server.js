@@ -76,7 +76,7 @@ app.get('/auth-url', (req, res) => {
     client_id: CLIENT_ID,
     response_type: 'code',
     redirect_uri: REDIRECT_URI,
-    scope: 'identify',
+    scope: 'identify guilds guilds.members.read',
     state,
     prompt: 'consent'
   }).toString();
@@ -116,6 +116,32 @@ app.get('/oauth/callback', async (req, res) => {
   } catch (e) {
     return res.status(502).type('text/html').send(page('Authorization failed', escapeHtml(String(e.message || e))));
   }
+});
+
+// Diagnostic — shows per-guild what the bot saw. Use to debug "wrongly rejected".
+app.get('/diagnose', async (req, res) => {
+  const uid = String(req.query.u || '').trim();
+  if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('Invalid user id');
+  const out = { user: uid, guilds: [] };
+  for (const g of GUILDS) {
+    const row = { guild: g };
+    try {
+      const r = await fetch(`https://discord.com/api/v10/guilds/${g}/members/${uid}`, {
+        headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
+      });
+      row.http = r.status;
+      if (r.ok) {
+        const m = await r.json();
+        row.roles = m.roles || [];
+        row.matched = (m.roles || []).filter(x => ROLES.includes(x));
+        row.has_any_accepted_role = row.matched.length > 0;
+      } else {
+        row.body = (await r.text()).slice(0, 200);
+      }
+    } catch (e) { row.err = String(e.message || e); }
+    out.guilds.push(row);
+  }
+  res.type('application/json').send(JSON.stringify(out, null, 2));
 });
 
 app.get('/poll', (req, res) => {
