@@ -85,7 +85,7 @@ app.get('/auth-url', (req, res) => {
     client_id: CLIENT_ID,
     response_type: 'code',
     redirect_uri: REDIRECT_URI,
-    scope: 'identify guilds guilds.members.read',
+    scope: 'identify',
     state,
     prompt: 'consent'
   }).toString();
