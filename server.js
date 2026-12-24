@@ -158,10 +158,10 @@ app.get('/poll', (req, res) => {
 });
 
 // ============================================================================
-// VERIFY — buyer + role gate
+// VERIFY — buyer + role gate (accepts GET or POST; uid from query or body)
 // ============================================================================
-app.post('/verify', async (req, res) => {
-    const uid = String(req.body?.uid || '').trim();
+async function verifyHandler(req, res) {
+    const uid = String(req.body?.uid || req.query?.uid || '').trim();
     if (!/^\d{5,25}$/.test(uid)) return res.status(400).json({ ok: false, reason: 'Invalid uid' });
 
     // gate 1: buyer allowlist
@@ -196,7 +196,10 @@ app.post('/verify', async (req, res) => {
     }
 
     res.json({ ok: true, auto_enrolled: false });
-});
+}
+
+app.get('/verify',  verifyHandler);
+app.post('/verify', verifyHandler);
 
 // ============================================================================
 // DIAGNOSE — per-guild debug
