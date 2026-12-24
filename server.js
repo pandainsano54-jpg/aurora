@@ -161,7 +161,9 @@ app.get('/poll', (req, res) => {
 // VERIFY — buyer + role gate (accepts GET or POST; uid from query or body)
 // ============================================================================
 async function verifyHandler(req, res) {
-    // Aurora sends ?u=<uid>; also accept uid= and user_id= for flexibility
+    // Aurora sends ?u=<uid>; also accept uid= and user_id= for flexibility.
+    // Aurora expects the response body to be the literal plain text "ok" on success,
+    // or any other body on failure.
     const uid = String(
         req.query?.u ||
         req.query?.uid ||
@@ -171,17 +173,17 @@ async function verifyHandler(req, res) {
         req.body?.user_id ||
         ''
     ).trim();
-    if (!/^\d{5,25}$/.test(uid)) return res.status(400).json({ ok: false, reason: 'Invalid uid' });
+
+    const fail = (reason) => res.type('text/plain').send(reason);
+
+    if (!/^\d{5,25}$/.test(uid)) return fail('Invalid uid');
 
     // gate 1: buyer allowlist
-    if (!BUYERS.has(uid)) {
-        return res.json({ ok: false, reason: 'Not a buyer. Purchase in Discord.' });
-    }
+    if (!BUYERS.has(uid)) return fail('Not a buyer. Purchase in Discord.');
 
     // gate 2: has required role in at least one guild
     if (!BOT_TOKEN || GUILD_IDS.length === 0 || ROLE_IDS.length === 0) {
-        // no role check configured, but buyer passed
-        return res.json({ ok: true, auto_enrolled: false });
+        return res.type('text/plain').send('ok');
     }
 
     let hasRole = false;
@@ -200,11 +202,9 @@ async function verifyHandler(req, res) {
         } catch (e) { /* skip this guild */ }
     }
 
-    if (!hasRole) {
-        return res.json({ ok: false, reason: 'Missing required Discord role.' });
-    }
+    if (!hasRole) return fail('Missing required Discord role.');
 
-    res.json({ ok: true, auto_enrolled: false });
+    res.type('text/plain').send('ok');
 }
 
 app.get('/verify',  verifyHandler);
