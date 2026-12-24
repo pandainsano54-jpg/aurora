@@ -2,7 +2,6 @@
 // Deploy on Railway. All runtime config via env vars (see .env.example).
 
 const express = require('express');
-const fetch = (...a) => import('node-fetch').then(({ default: f }) => f(...a));
 const fs = require('fs');
 const path = require('path');
 
