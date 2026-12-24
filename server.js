@@ -30,11 +30,20 @@ if (!BOT_TOKEN || GUILDS.length === 0 || ROLES.length === 0) {
 
 console.log(`aurora-gate watching ${GUILDS.length} guild(s), ${ROLES.length} role(s)`);
 
-// in-memory state → user_id map (TTL 10 min)
+// in-memory state → {uid, username, avatar_url} map (TTL 10 min)
 const pending = new Map();
-function putPending(state, uid) {
-  pending.set(state, { uid, at: Date.now() });
+function putPending(state, data) {
+  pending.set(state, { ...data, at: Date.now() });
   setTimeout(() => pending.delete(state), 10 * 60 * 1000);
+}
+function avatarUrl(id, hash, discriminator) {
+  if (hash) {
+    const ext = hash.startsWith('a_') ? 'gif' : 'png';
+    return `https://cdn.discordapp.com/avatars/${id}/${hash}.${ext}?size=128`;
+  }
+  // default avatar
+  const idx = discriminator && discriminator !== '0' ? (parseInt(discriminator, 10) % 5) : Number((BigInt(id) >> 22n) % 6n);
+  return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
 }
 
 app.get('/', (_req, res) => res.type('text/plain').send('aurora-gate alive'));
@@ -110,9 +119,14 @@ app.get('/oauth/callback', async (req, res) => {
     });
     if (!meRes.ok) return res.status(502).type('text/html').send(page('Authorization failed', 'Could not fetch Discord user.'));
     const me = await meRes.json();
-    putPending(state, me.id);
+    const data = {
+      uid: me.id,
+      username: me.global_name || me.username || '',
+      avatar_url: avatarUrl(me.id, me.avatar, me.discriminator)
+    };
+    putPending(state, data);
     return res.type('text/html').send(page('Authorization complete',
-      `Hi <b>${escapeHtml(me.username || 'friend')}</b>. You can close this tab and return to Aurora.`));
+      `Hi <b>${escapeHtml(data.username || 'friend')}</b>. You can close this tab and return to Aurora.`));
   } catch (e) {
     return res.status(502).type('text/html').send(page('Authorization failed', escapeHtml(String(e.message || e))));
   }
@@ -149,7 +163,9 @@ app.get('/poll', (req, res) => {
   const p = pending.get(state);
   if (!p) return res.status(404).type('text/plain').send('pending');
   pending.delete(state);
-  return res.type('text/plain').send(p.uid);
+  return res.type('application/json').send(JSON.stringify({
+    uid: p.uid, username: p.username, avatar_url: p.avatar_url
+  }));
 });
 
 function escapeHtml(s) {
