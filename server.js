@@ -11,8 +11,11 @@ const crypto = require('crypto');
 const app = express();
 
 const BOT_TOKEN     = process.env.DISCORD_BOT_TOKEN;
-const GUILD_ID      = process.env.GUILD_ID;
-const ROLE_ID       = process.env.ROLE_ID;
+// Multi-guild / multi-role. Comma-separated lists. Back-compat with single GUILD_ID / ROLE_ID.
+const GUILDS = (process.env.GUILD_IDS || process.env.GUILD_ID || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const ROLES  = (process.env.ROLE_IDS  || process.env.ROLE_ID  || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
 const CLIENT_ID     = process.env.DISCORD_CLIENT_ID     || '';
 const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
 // Public URL where Discord will redirect after authorize. Must EXACTLY match
@@ -20,10 +23,12 @@ const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
 const REDIRECT_BASE = process.env.REDIRECT_BASE || '';   // e.g. https://foo.up.railway.app
 const REDIRECT_URI  = REDIRECT_BASE ? (REDIRECT_BASE + '/oauth/callback') : '';
 
-if (!BOT_TOKEN || !GUILD_ID || !ROLE_ID) {
-  console.error('Missing env vars. Set DISCORD_BOT_TOKEN, GUILD_ID, ROLE_ID.');
+if (!BOT_TOKEN || GUILDS.length === 0 || ROLES.length === 0) {
+  console.error('Missing env vars. Set DISCORD_BOT_TOKEN, GUILD_IDS (or GUILD_ID), ROLE_IDS (or ROLE_ID).');
   process.exit(1);
 }
+
+console.log(`aurora-gate watching ${GUILDS.length} guild(s), ${ROLES.length} role(s)`);
 
 // in-memory state → user_id map (TTL 10 min)
 const pending = new Map();
@@ -37,18 +42,31 @@ app.get('/', (_req, res) => res.type('text/plain').send('aurora-gate alive'));
 app.get('/verify', async (req, res) => {
   const uid = String(req.query.u || '').trim();
   if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('Invalid user id');
-  try {
-    const r = await fetch(`https://discord.com/api/v10/guilds/${GUILD_ID}/members/${uid}`, {
-      headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
-    });
-    if (r.status === 404) return res.status(403).type('text/plain').send('You are not in the server. Join first.');
-    if (!r.ok) return res.status(502).type('text/plain').send('Discord API error: ' + r.status);
-    const m = await r.json();
-    if (Array.isArray(m.roles) && m.roles.includes(ROLE_ID)) return res.type('text/plain').send('ok');
-    return res.status(403).type('text/plain').send("You don't have the required role. Ask an admin.");
-  } catch (e) {
-    return res.status(502).type('text/plain').send('Upstream error: ' + (e.message || e));
+
+  let seenInAnyGuild = false;
+  let lastApiErr = null;
+  for (const guildId of GUILDS) {
+    try {
+      const r = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members/${uid}`, {
+        headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
+      });
+      if (r.status === 404) continue;              // not in this guild — try next
+      if (r.status === 429) { lastApiErr = 'rate limited'; continue; }
+      if (!r.ok) { lastApiErr = 'guild ' + guildId + ': ' + r.status; continue; }
+      seenInAnyGuild = true;
+      const m = await r.json();
+      if (!Array.isArray(m.roles)) continue;
+      for (const role of m.roles) {
+        if (ROLES.includes(role)) return res.type('text/plain').send('ok');
+      }
+    } catch (e) {
+      lastApiErr = (e.message || String(e));
+    }
   }
+
+  if (lastApiErr && !seenInAnyGuild) return res.status(502).type('text/plain').send('Upstream error: ' + lastApiErr);
+  if (!seenInAnyGuild) return res.status(403).type('text/plain').send('You are not in any approved server.');
+  return res.status(403).type('text/plain').send("You don't have the required role in any approved server.");
 });
 
 app.get('/auth-url', (req, res) => {
