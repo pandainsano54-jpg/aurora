@@ -18,6 +18,32 @@ const ROLES  = (process.env.ROLE_IDS  || process.env.ROLE_ID  || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 const CLIENT_ID     = process.env.DISCORD_CLIENT_ID     || '';
 const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+// Hard allowlist — only user_ids in this list can enter, regardless of role.
+// Separate from role check: even if someone gets the buyer role in your server
+// (via automation, mistake, or manipulation), they can't enter unless YOU
+// manually added them here after confirming payment. Comma-separated IDs.
+const BUYERS_FILE_PATH = require('path').join(__dirname, 'buyers.json');
+const fs = require('fs');
+function loadBuyers() {
+  const set = new Set(
+    (process.env.BUYER_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
+  );
+  try {
+    if (fs.existsSync(BUYERS_FILE_PATH)) {
+      const arr = JSON.parse(fs.readFileSync(BUYERS_FILE_PATH, 'utf8'));
+      for (const x of arr) if (x) set.add(String(x).trim());
+    }
+  } catch (_) {}
+  return set;
+}
+let BUYERS = loadBuyers();
+function saveBuyers() {
+  try {
+    const arr = Array.from(BUYERS).sort();
+    fs.writeFileSync(BUYERS_FILE_PATH, JSON.stringify(arr, null, 2));
+  } catch (e) { console.error('saveBuyers failed:', e.message); }
+}
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 // Public URL where Discord will redirect after authorize. Must EXACTLY match
 // one of the Redirects configured in your Discord app's OAuth2 settings.
 const REDIRECT_BASE = process.env.REDIRECT_BASE || '';   // e.g. https://foo.up.railway.app
@@ -52,6 +78,16 @@ app.get('/verify', async (req, res) => {
   const uid = String(req.query.u || '').trim();
   if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('Invalid user id');
 
+  // Gate 1: hard allowlist. User must be in BUYER_IDS or buyers.json. No
+  // exceptions — role alone does NOT grant access.
+  if (!BUYERS.has(uid)) {
+    return res.status(403).type('text/plain').send(
+      "Your account is not on the paid list. If you paid, open a ticket with id " + uid + "."
+    );
+  }
+
+  // Gate 2: still must have role in an approved server (keeps allowlisted
+  // users honest — if you remove their role, they lose access immediately).
   let seenInAnyGuild = false;
   let lastApiErr = null;
   for (const guildId of GUILDS) {
@@ -59,7 +95,7 @@ app.get('/verify', async (req, res) => {
       const r = await fetch(`https://discord.com/api/v10/guilds/${guildId}/members/${uid}`, {
         headers: { 'Authorization': `Bot ${BOT_TOKEN}` }
       });
-      if (r.status === 404) continue;              // not in this guild — try next
+      if (r.status === 404) continue;
       if (r.status === 429) { lastApiErr = 'rate limited'; continue; }
       if (!r.ok) { lastApiErr = 'guild ' + guildId + ': ' + r.status; continue; }
       seenInAnyGuild = true;
@@ -74,8 +110,45 @@ app.get('/verify', async (req, res) => {
   }
 
   if (lastApiErr && !seenInAnyGuild) return res.status(502).type('text/plain').send('Upstream error: ' + lastApiErr);
-  if (!seenInAnyGuild) return res.status(403).type('text/plain').send('You are not in any approved server.');
-  return res.status(403).type('text/plain').send("You don't have the required role in any approved server.");
+  if (!seenInAnyGuild) return res.status(403).type('text/plain').send('You are not in the approved server.');
+  return res.status(403).type('text/plain').send("Your buyer role was removed. Contact support.");
+});
+
+// Admin endpoints — require ADMIN_TOKEN. Use these to manage the buyer list.
+function requireAdmin(req, res) {
+  if (!ADMIN_TOKEN || req.query.token !== ADMIN_TOKEN) {
+    res.status(401).type('text/plain').send('unauthorized');
+    return false;
+  }
+  return true;
+}
+
+app.get('/admin/add', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const uid = String(req.query.u || '').trim();
+  if (!/^\d{15,22}$/.test(uid)) return res.status(400).type('text/plain').send('invalid id');
+  BUYERS.add(uid);
+  saveBuyers();
+  res.type('text/plain').send('added ' + uid + '  (total: ' + BUYERS.size + ')');
+});
+
+app.get('/admin/remove', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const uid = String(req.query.u || '').trim();
+  if (!BUYERS.delete(uid)) return res.status(404).type('text/plain').send('not in list');
+  saveBuyers();
+  res.type('text/plain').send('removed ' + uid + '  (total: ' + BUYERS.size + ')');
+});
+
+app.get('/admin/list', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.type('application/json').send(JSON.stringify(Array.from(BUYERS).sort(), null, 2));
+});
+
+app.get('/admin/reload', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  BUYERS = loadBuyers();
+  res.type('text/plain').send('reloaded: ' + BUYERS.size + ' buyers');
 });
 
 app.get('/auth-url', (req, res) => {
