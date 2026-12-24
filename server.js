@@ -160,10 +160,84 @@ app.get('/poll', (req, res) => {
 // ============================================================================
 // VERIFY — buyer + role gate (accepts GET or POST; uid from query or body)
 // ============================================================================
+// ---- role check: pair-based, checks all guilds, distinguishes failure modes ----
+// Env can be:
+//   GUILD_IDS=g1,g2  +  ROLE_IDS=r1,r2  (any role in any guild = pass)
+//   OR
+//   GUILD_ROLE_PAIRS=g1:r1a,r1b;g2:r2a  (per-guild roles; recommended for multi-server)
+async function checkMemberRole(uid) {
+    // Returns { ok: true } on pass, or { ok: false, detail: "..." } on fail.
+    if (!BOT_TOKEN) return { ok: true, detail: 'no bot token; skipping role check' };
+
+    // Build (guild, [roles]) pairs
+    const pairs = [];
+    const pairEnv = (process.env.GUILD_ROLE_PAIRS || '').trim();
+    if (pairEnv) {
+        for (const chunk of pairEnv.split(';')) {
+            const [g, roles] = chunk.split(':');
+            if (!g || !roles) continue;
+            pairs.push({
+                gid: g.trim(),
+                roles: roles.split(',').map(r => r.trim()).filter(Boolean)
+            });
+        }
+    } else if (GUILD_IDS.length && ROLE_IDS.length) {
+        // Fallback: treat all ROLE_IDS as valid in all GUILD_IDS.
+        for (const g of GUILD_IDS) pairs.push({ gid: g, roles: [...ROLE_IDS] });
+    } else {
+        return { ok: true, detail: 'no guilds/roles configured' };
+    }
+
+    const notes = [];
+    let inAnyGuild = false;
+
+    for (const { gid, roles } of pairs) {
+        let data = null;
+        let status = 0;
+        try {
+            const r = await fetch(
+                `https://discord.com/api/guilds/${gid}/members/${uid}`,
+                { headers: { Authorization: `Bot ${BOT_TOKEN}` } }
+            );
+            status = r.status;
+            data = await r.json().catch(() => null);
+        } catch (e) {
+            notes.push(`guild ${gid}: network error (${String(e.message || e).slice(0, 60)})`);
+            continue;
+        }
+
+        if (status === 429) {
+            notes.push(`guild ${gid}: rate-limited`);
+            continue;
+        }
+        if (status === 404 || data?.code === 10007 || data?.code === 10013) {
+            notes.push(`guild ${gid}: user not in server`);
+            continue;
+        }
+        if (status === 403 || data?.code === 50001 || data?.code === 50013) {
+            notes.push(`guild ${gid}: bot can't read members (intent/perm missing)`);
+            continue;
+        }
+        if (!data || !Array.isArray(data.roles)) {
+            notes.push(`guild ${gid}: unexpected response (status ${status})`);
+            continue;
+        }
+
+        inAnyGuild = true;
+        const userRoles = data.roles.map(String);
+        if (userRoles.some(rid => roles.includes(rid))) {
+            return { ok: true, detail: `pass via guild ${gid}`, notes };
+        }
+        notes.push(`guild ${gid}: in server but missing required role (has ${userRoles.length} roles, need one of ${roles.join(',')})`);
+    }
+
+    if (!inAnyGuild) {
+        return { ok: false, detail: 'not in any configured server', notes };
+    }
+    return { ok: false, detail: 'in server(s) but missing required role', notes };
+}
+
 async function verifyHandler(req, res) {
-    // Aurora sends ?u=<uid>; also accept uid= and user_id= for flexibility.
-    // Aurora expects the response body to be the literal plain text "ok" on success,
-    // or any other body on failure.
     const uid = String(
         req.query?.u ||
         req.query?.uid ||
@@ -181,28 +255,14 @@ async function verifyHandler(req, res) {
     // gate 1: buyer allowlist
     if (!BUYERS.has(uid)) return fail('Not a buyer. Purchase in Discord.');
 
-    // gate 2: has required role in at least one guild
-    if (!BOT_TOKEN || GUILD_IDS.length === 0 || ROLE_IDS.length === 0) {
-        return res.type('text/plain').send('ok');
+    // gate 2: role check (pair-based, robust)
+    const result = await checkMemberRole(uid);
+    if (!result.ok) {
+        if (result.detail === 'not in any configured server') {
+            return fail('You are not in the Discord server. Join first, then try again.');
+        }
+        return fail('Missing required role. If you just got it, wait 30s and retry.');
     }
-
-    let hasRole = false;
-    for (const gid of GUILD_IDS) {
-        try {
-            const r = await (await fetch(
-                `https://discord.com/api/guilds/${gid}/members/${uid}`,
-                { headers: { Authorization: `Bot ${BOT_TOKEN}` } }
-            )).json();
-            if (r && Array.isArray(r.roles)) {
-                if (r.roles.some(rid => ROLE_IDS.includes(String(rid)))) {
-                    hasRole = true;
-                    break;
-                }
-            }
-        } catch (e) { /* skip this guild */ }
-    }
-
-    if (!hasRole) return fail('Missing required Discord role.');
 
     res.type('text/plain').send('ok');
 }
@@ -214,21 +274,16 @@ app.post('/verify', verifyHandler);
 // DIAGNOSE — per-guild debug
 // ============================================================================
 app.get('/diagnose', async (req, res) => {
-    const uid = String(req.query.uid || '');
+    const uid = String(req.query.uid || req.query.u || '');
     if (!uid) return res.status(400).json({ error: 'missing uid' });
-    const results = { uid, buyer: BUYERS.has(uid), guilds: [] };
-    for (const gid of GUILD_IDS) {
-        try {
-            const r = await (await fetch(
-                `https://discord.com/api/guilds/${gid}/members/${uid}`,
-                { headers: { Authorization: `Bot ${BOT_TOKEN}` } }
-            )).json();
-            results.guilds.push({ gid, member: !!r?.user, roles: r?.roles || [], has_required: Array.isArray(r?.roles) && r.roles.some(rid => ROLE_IDS.includes(String(rid))) });
-        } catch (e) {
-            results.guilds.push({ gid, error: String(e.message || e) });
-        }
-    }
-    res.json(results);
+    const roleResult = await checkMemberRole(uid);
+    res.json({
+        uid,
+        buyer: BUYERS.has(uid),
+        pairs_configured: (process.env.GUILD_ROLE_PAIRS || '').trim() || `${GUILD_IDS.length} guild(s) + ${ROLE_IDS.length} role(s) (flat)`,
+        role_check: roleResult,
+        would_verify: BUYERS.has(uid) && roleResult.ok
+    });
 });
 
 // ============================================================================
