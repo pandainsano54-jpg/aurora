@@ -161,7 +161,16 @@ app.get('/poll', (req, res) => {
 // VERIFY — buyer + role gate (accepts GET or POST; uid from query or body)
 // ============================================================================
 async function verifyHandler(req, res) {
-    const uid = String(req.body?.uid || req.query?.uid || '').trim();
+    // Aurora sends ?u=<uid>; also accept uid= and user_id= for flexibility
+    const uid = String(
+        req.query?.u ||
+        req.query?.uid ||
+        req.query?.user_id ||
+        req.body?.uid ||
+        req.body?.u ||
+        req.body?.user_id ||
+        ''
+    ).trim();
     if (!/^\d{5,25}$/.test(uid)) return res.status(400).json({ ok: false, reason: 'Invalid uid' });
 
     // gate 1: buyer allowlist
