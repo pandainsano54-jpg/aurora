@@ -48,8 +48,8 @@ loadBuyers();
 const UPDATE_MANIFEST = {
     version_code: 1,                                                        // integer, bump each release
     version_name: "1.0.0",                                                  // shown to user
-    url: (REDIRECT_BASE || 'https://web-production-40609698.up.railway.app') + '/download',
-    sha256: "3cac8950d26cd6f4b37aacec6c87145d0d4a9a102ac9a8051ce7e91b5bb8b663",
+    url: "https://github.com/pandainsano54-jpg/aurora/releases/download/v.1.0.0/AuroraModding.apk",
+    sha256: "18cae1a64d630b4fe43186c1ea80ee3ea3800309559ad40be646eab1791907e6",
     critical: false,                                                        // true = user cannot dismiss
     notes: "Initial release."
 };
